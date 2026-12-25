@@ -23,6 +23,26 @@ it. Values marked as settings can be changed without touching the code.
 | A batch can be picked only with at least `shelflife.min-days-left` days left. The default, 0, allows picking on the expiry date itself. | Setting, A |
 | A batch that already expired can still be received, so stock matches what is on the shelf. It is never picked. | A |
 
+## Blocking
+
+| Rule | Source |
+| --- | --- |
+| A batch can be blocked for one of three reasons: `damaged`, `recall` or `quality_hold`. | A |
+| A blocked batch is not picked until it is unblocked. | The purpose of the project |
+| Only a batch with units left can be blocked, and not twice. Only a blocked batch can be unblocked. | A |
+| An expired batch needs no block: it is never picked anyway. Its status stays `expired` even if it is also blocked. | A |
+| Every block and unblock is kept, oldest first, and never changed. | A |
+
+## Writing off
+
+| Rule | Source |
+| --- | --- |
+| Units leave stock without a pick for one of three reasons: `expired`, `damaged` or `recall`. | A |
+| `expired` is accepted only for a batch whose expiry date has passed in the warehouse, so the report can be trusted. | A |
+| Part of a batch can be written off, never more than it has left. A blocked batch can be written off. | A |
+| A write-off is kept with the warehouse's date at the time and never changed. | A |
+| The report covers warehouse days, both ends included, at most 366 days. It counts units, not money: ShelfLife has no prices. | A |
+
 ## Input
 
 | Rule | Source |
@@ -45,3 +65,9 @@ it. Values marked as settings can be changed without touching the code.
    flagged?
 6. Is a warehouse always in one time zone, or does one installation serve
    several sites?
+7. Which block and write-off reasons does the warehouse use? Does a recall
+   need a reference to the supplier's notice?
+8. Should an expired batch be written off automatically at a set time, or
+   always by a person?
+9. Does the write-off report need values, and where would the cost price come
+   from?

@@ -169,6 +169,82 @@ class StockApiTest {
                 .andExpect(jsonPath("$.today").value("2027-01-01"));
     }
 
+    long batchId(ResultActions result) throws Exception {
+        String location = result.andReturn().getResponse().getHeader("Location");
+        return Long.parseLong(location.substring(location.lastIndexOf('/') + 1));
+    }
+
+    @Test
+    void aBatchCanBeBlockedUnblockedAndWrittenOff() throws Exception {
+        long id = batchId(receive("API-HOLD", "H1", "2027-01-09", 5));
+        send("/api/batches/" + id + "/block", "{\"reason\": \"recall\"}")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("blocked"))
+                .andExpect(jsonPath("$.blocked").value("recall"));
+        send("/api/batches/" + id + "/block", "{\"reason\": \"damaged\"}")
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("already_blocked"));
+        mvc.perform(get("/api/reports/held-stock"))
+                .andExpect(jsonPath("$[0].lot").value("H1"))
+                .andExpect(jsonPath("$[0].blocked").value("recall"));
+        send("/api/batches/" + id + "/unblock", "")
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("pickable"))
+                .andExpect(jsonPath("$.blocked").doesNotExist());
+
+        send("/api/batches/" + id + "/write-offs", "{\"units\": 2, \"reason\": \"damaged\"}")
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.units").value(2))
+                .andExpect(jsonPath("$.reason").value("damaged"))
+                .andExpect(jsonPath("$.warehouseDay").value("2027-01-01"));
+        send("/api/batches/" + id + "/write-offs", "{\"units\": 1, \"reason\": \"expired\"}")
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("not_expired"));
+        send("/api/batches/" + id + "/write-offs", "{\"units\": 9, \"reason\": \"recall\"}")
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("not_enough_units"))
+                .andExpect(jsonPath("$.available").value(3));
+    }
+
+    @Test
+    void blockAndWriteOffInputIsChecked() throws Exception {
+        long id = batchId(receive("API-BAD", "B1", "2027-01-09", 5));
+        send("/api/batches/" + id + "/block", "{\"reason\": \"lost\"}")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.field").value("reason"));
+        send("/api/batches/" + id + "/write-offs", "{\"units\": 0, \"reason\": \"stolen\"}")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.length()").value(2));
+        send("/api/batches/999999/write-offs", "{\"units\": 1, \"reason\": \"damaged\"}")
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void theWriteOffReportListsEveryReason() throws Exception {
+        long old = batchId(receive("API-REP", "OLD", "2026-12-30", 4));
+        send("/api/batches/" + old + "/write-offs", "{\"units\": 4, \"reason\": \"expired\"}")
+                .andExpect(status().isCreated());
+        mvc.perform(get("/api/reports/write-offs?from=2027-01-01&to=2027-01-31"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.units").value(4))
+                .andExpect(jsonPath("$.byReason.expired").value(4))
+                .andExpect(jsonPath("$.byReason.damaged").value(0))
+                .andExpect(jsonPath("$.byReason.recall").value(0))
+                .andExpect(jsonPath("$.bySku.API-REP").value(4))
+                .andExpect(jsonPath("$.writeOffs[0].lot").value("OLD"));
+        mvc.perform(get("/api/reports/write-offs?from=2026-12-01&to=2026-12-31"))
+                .andExpect(jsonPath("$.units").value(0));
+        mvc.perform(get("/api/reports/write-offs?from=2027-02-01&to=2027-01-01"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("invalid_input"))
+                .andExpect(jsonPath("$.field").value("to"));
+        mvc.perform(get("/api/reports/write-offs?from=2027-01-01"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("invalid_input"));
+        mvc.perform(get("/api/reports/write-offs?from=yesterday&to=2027-01-01"))
+                .andExpect(status().isBadRequest());
+    }
+
     @Test
     void healthProbesAnswer() throws Exception {
         mvc.perform(get("/actuator/health/liveness")).andExpect(status().isOk());

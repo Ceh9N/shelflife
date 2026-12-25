@@ -6,8 +6,8 @@ expiry date. A pick takes units from the batch that expires first, never from
 one that has expired, and decides "today" by the clock in the warehouse, not
 on the server.
 
-> In progress. Phase 2 of 5: picking rules, the API and PostgreSQL. Blocking
-> batches and a write-off report come next.
+> In progress. Phase 3 of 5: picking, blocking, write-offs and their report.
+> The screens come next.
 
 ## How picking works
 
@@ -21,8 +21,27 @@ on the server.
    picks at once, on the same server or on two, never take the same units and
    never wait on each other in a circle.
 
-Picks are a record of what left the shelf. The database refuses to change or
-remove them, and its checks repeat the API's input rules.
+## Blocking and writing off
+
+A batch can be **blocked**, for example after damage or a recall. It is then
+skipped by picking until someone unblocks it. Expired batches need no block:
+they are never picked.
+
+Units that leave stock without a pick are **written off** with a reason:
+`expired`, `damaged` or `recall`. `expired` is accepted only for a batch that
+has really expired, so the report can be trusted. Part of a batch can be
+written off, never more than it has left.
+
+Two reports help clear the shelf:
+
+- **Held stock** lists every batch with units that cannot be picked, because
+  it expired or is blocked.
+- **Write-offs** sums the units written off between two warehouse days by
+  reason and by SKU, and lists each write-off. It counts units, not money:
+  ShelfLife has no prices.
+
+Picks, blocks and write-offs are a record of what happened. The database refuses
+to change or remove them, and its checks repeat the API's input rules.
 
 Each rule, its source and the open questions for a real warehouse are in
 [docs/RULES.md](docs/RULES.md).
@@ -41,6 +60,11 @@ Each rule, its source and the open questions for a real warehouse are in
 | `GET /api/stock/{sku}` | Units that can be picked, are too short or expired, and the batches in picking order |
 | `POST /api/picks` | Picks units. Body: `{"sku": "YOGURT-500", "units": 6}` |
 | `GET /api/picks/{id}` | A pick with the batches it took from |
+| `POST /api/batches/{id}/block` | Blocks a batch. Body: `{"reason": "recall"}` |
+| `POST /api/batches/{id}/unblock` | Unblocks it |
+| `POST /api/batches/{id}/write-offs` | Writes units off. Body: `{"units": 4, "reason": "expired"}` |
+| `GET /api/reports/held-stock` | Batches with units that are expired or blocked |
+| `GET /api/reports/write-offs?from=2027-01-01&to=2027-01-31` | Units written off by reason and SKU, and each write-off |
 | `GET /api/settings` | The time zone, minimum days left and today's date in the warehouse |
 
 A pick of 6 units:
@@ -61,11 +85,29 @@ A pick of 6 units:
 ```
 
 A batch's status is `pickable`, `too_short` (fewer days left than required),
-`expired` or `empty`.
+`expired`, `blocked` or `empty`.
+
+The write-off report:
+
+```json
+{
+  "from": "2026-12-25",
+  "to": "2026-12-25",
+  "units": 4,
+  "byReason": {"expired": 4, "damaged": 0, "recall": 0},
+  "bySku": {"BUTTER-250": 4},
+  "writeOffs": [
+    {"id": 1, "batchId": 4, "sku": "BUTTER-250", "lot": "R0", "expiresOn": "2026-12-23",
+     "units": 4, "reason": "expired", "writtenOffAt": "2026-12-25T11:31:02.114Z",
+     "warehouseDay": "2026-12-25"}
+  ]
+}
+```
 
 Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a
-stable `code`: `invalid_input` (400), `not_found` (404) or `not_enough_stock`
-(409, with `available`). Invalid input names the first `field` and lists every
+stable `code`: `invalid_input` (400), `not_found` (404) or a conflict (409):
+`not_enough_stock` and `not_enough_units` with `available`, `already_blocked`,
+`not_blocked`, `batch_empty` and `not_expired`. Invalid input names the first `field` and lists every
 problem:
 
 ```json
@@ -127,8 +169,10 @@ the same version as in Kubernetes.
 The tests cover the picking order and its tie-breaks, picks across batches,
 refusing a pick that is too large without changing stock, the day boundary in
 the warehouse's time zone in winter and summer, the minimum days left, 16
-pickers taking the last units at once, the database checks, picks that cannot
-be changed, and the API with its errors.
+pickers taking the last units at once, blocking and unblocking, write-offs and
+their rules, the report's day boundaries in the warehouse's time zone, picking
+and writing off the same batch at once, the database checks, records that
+cannot be changed, and the API with its errors.
 
 ## Project layout
 
@@ -151,6 +195,6 @@ k8s/                                                 Kubernetes manifests and lo
 
 ## Known limits
 
-- **No way to correct stock yet.** A batch counted wrong can only be fixed in
-  the database. Blocking batches and writing them off come in phase 3.
+- **Stock can only go down.** A batch counted too low cannot be corrected
+  upwards; receive the difference as a new batch.
 - **No sign-in.** Anyone who can reach the API can receive and pick.
