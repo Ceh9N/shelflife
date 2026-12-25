@@ -5,22 +5,28 @@ import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Batches and picks in PostgreSQL. A pick locks the product's batches in FEFO order, so
+ * Batches, picks, blocks and write-offs in PostgreSQL. A pick locks the product's batches in FEFO order, so
  * two picks, on one replica or two, never take the same units, and always lock in the same
- * order, so they cannot deadlock.
+ * order, so they cannot deadlock. Blocking and writing off lock the one batch they change.
  */
 @Service
 public class StockService {
 
-    private static final String BATCH = "id, sku, lot, expires_on, received_at, received, units_left";
+    private static final String BATCH = "id, sku, lot, expires_on, received_at, received, units_left, blocked_reason";
+
+    /** The longest period one write-off report covers. */
+    public static final int MAX_REPORT_DAYS = 366;
 
     private final JdbcClient jdbc;
     private final ExpiryRules rules;
@@ -147,6 +153,137 @@ public class StockService {
         return new Pick(head.id(), head.sku(), head.units(), head.pickedAt(), head.warehouseDay(), lines);
     }
 
+    /** Holds a batch back from picking until it is unblocked. */
+    @Transactional
+    public Batch block(long id, BlockReason reason) {
+        Batch batch = lock(id);
+        if (batch.left() == 0) {
+            throw StockException.conflict("batch_empty", "Batch " + id + " has no units left.");
+        }
+        if (batch.blocked() != null) {
+            throw StockException.conflict("already_blocked", "Batch " + id + " is already blocked: " + batch.blocked().code() + ".");
+        }
+        jdbc.sql("UPDATE batch SET blocked_reason = ? WHERE id = ?").params(reason.code(), id).update();
+        jdbc.sql("INSERT INTO batch_block (batch_id, blocked, reason, at) VALUES (?, true, ?, ?)")
+                .params(id, reason.code(), now())
+                .update();
+        return batch(id);
+    }
+
+    @Transactional
+    public Batch unblock(long id) {
+        Batch batch = lock(id);
+        if (batch.blocked() == null) {
+            throw StockException.conflict("not_blocked", "Batch " + id + " is not blocked.");
+        }
+        jdbc.sql("UPDATE batch SET blocked_reason = NULL WHERE id = ?").param(id).update();
+        jdbc.sql("INSERT INTO batch_block (batch_id, blocked, reason, at) VALUES (?, false, NULL, ?)")
+                .params(id, now())
+                .update();
+        return batch(id);
+    }
+
+    /**
+     * Removes units from stock without picking them. "expired" is accepted only for a batch
+     * that has expired in the warehouse, so the report can be trusted.
+     */
+    @Transactional
+    public WriteOff writeOff(long id, int units, WriteOffReason reason) {
+        Batch batch = lock(id);
+        LocalDate today = rules.today();
+        if (units > batch.left()) {
+            throw new StockException(
+                    StockException.Kind.CONFLICT,
+                    "not_enough_units",
+                    "Batch " + id + " has only " + batch.left() + " units left.",
+                    Map.of("available", (long) batch.left()));
+        }
+        if (reason == WriteOffReason.EXPIRED && rules.daysLeft(batch, today) >= 0) {
+            throw StockException.conflict(
+                    "not_expired", "Batch " + id + " can be used until " + batch.expiresOn() + ". Choose another reason.");
+        }
+        jdbc.sql("UPDATE batch SET units_left = units_left - ? WHERE id = ?").params(units, id).update();
+        long writeOffId = jdbc.sql("""
+                        INSERT INTO write_off (batch_id, units, reason, written_off_at, warehouse_day)
+                        VALUES (?, ?, ?, ?, ?) RETURNING id""")
+                .params(id, units, reason.code(), now(), today)
+                .query(Long.class)
+                .single();
+        return writeOffs("w.id = ?", List.of(writeOffId)).getFirst();
+    }
+
+    /** Write-offs whose warehouse day is between {@code from} and {@code to}, both included. */
+    @Transactional(readOnly = true)
+    public WriteOffReport writeOffReport(LocalDate from, LocalDate to) {
+        if (to.isBefore(from)) {
+            throw new StockException(StockException.Kind.INVALID, "invalid_input", "to is before from.", Map.of("field", "to"));
+        }
+        if (ChronoUnit.DAYS.between(from, to) >= MAX_REPORT_DAYS) {
+            throw new StockException(
+                    StockException.Kind.INVALID,
+                    "invalid_input",
+                    "A report covers at most " + MAX_REPORT_DAYS + " days.",
+                    Map.of("field", "to"));
+        }
+        List<WriteOff> found = writeOffs("w.warehouse_day BETWEEN ? AND ?", List.of(from, to));
+        Map<WriteOffReason, Long> byReason = new EnumMap<>(WriteOffReason.class);
+        Map<String, Long> bySku = new TreeMap<>();
+        for (WriteOff w : found) {
+            byReason.merge(w.reason(), (long) w.units(), Long::sum);
+            bySku.merge(w.sku(), (long) w.units(), Long::sum);
+        }
+        long units = found.stream().mapToLong(WriteOff::units).sum();
+        return new WriteOffReport(from, to, units, byReason, bySku, found);
+    }
+
+    /** Batches with units that cannot be picked because they expired or are blocked. */
+    @Transactional(readOnly = true)
+    public List<Stock.Entry> heldStock() {
+        LocalDate today = rules.today();
+        return jdbc.sql("""
+                        SELECT %s FROM batch
+                        WHERE units_left > 0 AND (expires_on < ? OR blocked_reason IS NOT NULL)
+                        ORDER BY expires_on, sku, received_at, id""".formatted(BATCH))
+                .param(today)
+                .query(StockService::batch)
+                .list()
+                .stream()
+                .map(b -> new Stock.Entry(b, rules.status(b, today), rules.daysLeft(b, today)))
+                .toList();
+    }
+
+    private Batch lock(long id) {
+        return jdbc.sql("SELECT " + BATCH + " FROM batch WHERE id = ? FOR UPDATE")
+                .param(id)
+                .query(StockService::batch)
+                .optional()
+                .orElseThrow(() -> StockException.notFound("Batch", id));
+    }
+
+    private OffsetDateTime now() {
+        return OffsetDateTime.ofInstant(rules.now(), ZoneOffset.UTC);
+    }
+
+    private List<WriteOff> writeOffs(String where, List<?> params) {
+        return jdbc.sql("""
+                        SELECT w.id, w.batch_id, b.sku, b.lot, b.expires_on, w.units, w.reason,
+                               w.written_off_at, w.warehouse_day
+                        FROM write_off w JOIN batch b ON b.id = w.batch_id
+                        WHERE %s ORDER BY w.warehouse_day, w.id""".formatted(where))
+                .params(params)
+                .query((rs, n) -> new WriteOff(
+                        rs.getLong("id"),
+                        rs.getLong("batch_id"),
+                        rs.getString("sku"),
+                        rs.getString("lot"),
+                        rs.getObject("expires_on", LocalDate.class),
+                        rs.getInt("units"),
+                        WriteOffReason.of(rs.getString("reason")),
+                        rs.getObject("written_off_at", OffsetDateTime.class).toInstant(),
+                        rs.getObject("warehouse_day", LocalDate.class)))
+                .list();
+    }
+
     private static Batch batch(ResultSet rs, int row) throws SQLException {
         return new Batch(
                 rs.getLong("id"),
@@ -155,6 +292,7 @@ public class StockService {
                 rs.getObject("expires_on", LocalDate.class),
                 rs.getObject("received_at", OffsetDateTime.class).toInstant(),
                 rs.getInt("received"),
-                rs.getInt("units_left"));
+                rs.getInt("units_left"),
+                rs.getString("blocked_reason") == null ? null : BlockReason.of(rs.getString("blocked_reason")));
     }
 }

@@ -63,6 +63,19 @@ class ExpiryRulesTest {
     }
 
     @Test
+    void aBlockedBatchIsBlockedUnlessItIsEmptyOrExpired() {
+        var rules = new ExpiryRules(new TestClock("2027-01-10T12:00:00Z"), ZoneId.of("UTC"), 0);
+        var today = rules.today();
+        Instant at = Instant.parse("2026-12-01T08:00:00Z");
+        var fresh = new Batch(1, "MILK", "L1", LocalDate.parse("2027-02-01"), at, 5, 5, BlockReason.RECALL);
+        var expired = new Batch(2, "MILK", "L2", LocalDate.parse("2027-01-09"), at, 5, 5, BlockReason.RECALL);
+        var empty = new Batch(3, "MILK", "L3", LocalDate.parse("2027-02-01"), at, 5, 0, BlockReason.RECALL);
+        assertThat(rules.status(fresh, today)).isEqualTo(BatchStatus.BLOCKED);
+        assertThat(rules.status(expired, today)).isEqualTo(BatchStatus.EXPIRED);
+        assertThat(rules.status(empty, today)).isEqualTo(BatchStatus.EMPTY);
+    }
+
+    @Test
     void anEmptyBatchIsEmptyWhateverItsDate() {
         var rules = new ExpiryRules(new TestClock("2027-01-10T12:00:00Z"), ZoneId.of("UTC"), 0);
         var empty = new Batch(1, "MILK", "L1", LocalDate.parse("2027-01-01"), Instant.EPOCH, 5, 0);

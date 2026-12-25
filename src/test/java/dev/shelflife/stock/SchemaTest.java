@@ -38,7 +38,7 @@ class SchemaTest {
         assertThat(jdbc.sql("SELECT max(version) FROM flyway_schema_history WHERE success")
                         .query(String.class)
                         .single())
-                .isEqualTo("1");
+                .isEqualTo("2");
     }
 
     @Test
@@ -57,6 +57,32 @@ class SchemaTest {
     })
     void aBatchTheApiWouldRefuseIsRefused(String name, String sku, String lot, int received, int left, String check) {
         assertThatThrownBy(() -> insert(sku, lot, received, left)).hasMessageContaining(check);
+    }
+
+    @Test
+    void onlyKnownReasonsAreStored() {
+        insert("MILK", "A", 5, 5);
+        assertThatThrownBy(() -> jdbc.sql("UPDATE batch SET blocked_reason = 'lost'").update())
+                .hasMessageContaining("batch_blocked_reason_known");
+        assertThatThrownBy(() -> jdbc.sql("""
+                        INSERT INTO write_off (batch_id, units, reason, written_off_at, warehouse_day)
+                        SELECT id, 1, 'stolen', now(), current_date FROM batch""").update())
+                .hasMessageContaining("write_off_reason_known");
+        assertThatThrownBy(() -> jdbc.sql("""
+                        INSERT INTO batch_block (batch_id, blocked, reason, at)
+                        SELECT id, true, NULL, now() FROM batch""").update())
+                .hasMessageContaining("batch_block_reason_when_blocked");
+    }
+
+    @Test
+    void blocksAndWriteOffsAreNeverChanged() {
+        var batch = stock.receive("MILK", "A", LocalDate.parse("2027-02-01"), 5);
+        stock.block(batch.id(), BlockReason.DAMAGED);
+        stock.writeOff(batch.id(), 1, WriteOffReason.DAMAGED);
+        assertThatThrownBy(() -> jdbc.sql("UPDATE batch_block SET reason = 'recall'").update())
+                .hasMessageContaining("never changed");
+        assertThatThrownBy(() -> jdbc.sql("UPDATE write_off SET units = 2").update())
+                .hasMessageContaining("never changed");
     }
 
     @Test

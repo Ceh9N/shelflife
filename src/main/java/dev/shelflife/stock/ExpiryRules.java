@@ -45,6 +45,7 @@ public final class ExpiryRules {
         return ChronoUnit.DAYS.between(today, batch.expiresOn());
     }
 
+    /** Empty comes first, then expired, which no unblocking can undo, then blocked. */
     public BatchStatus status(Batch batch, LocalDate today) {
         if (batch.left() == 0) {
             return BatchStatus.EMPTY;
@@ -52,6 +53,9 @@ public final class ExpiryRules {
         long days = daysLeft(batch, today);
         if (days < 0) {
             return BatchStatus.EXPIRED;
+        }
+        if (batch.blocked() != null) {
+            return BatchStatus.BLOCKED;
         }
         return days < minDaysLeft ? BatchStatus.TOO_SHORT : BatchStatus.PICKABLE;
     }

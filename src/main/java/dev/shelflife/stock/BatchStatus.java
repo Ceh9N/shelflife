@@ -8,6 +8,8 @@ public enum BatchStatus {
     TOO_SHORT,
     /** The expiry date has passed in the warehouse's time zone. Never picked. */
     EXPIRED,
+    /** Held back by a person, for example after damage or a recall. Not picked until unblocked. */
+    BLOCKED,
     /** Nothing left. */
     EMPTY
 }
