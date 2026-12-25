@@ -1,0 +1,16 @@
+services:
+  app:
+    build:
+      context: .
+      target: app
+    ports:
+      - "127.0.0.1:8084:8080"
+    environment:
+      SHELFLIFE_ZONE: Europe/Amsterdam
+      SHELFLIFE_MIN_DAYS_LEFT: "0"
+
+  test:
+    profiles: [test]
+    build:
+      context: .
+      target: test

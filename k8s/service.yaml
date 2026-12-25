@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: shelflife
+spec:
+  selector:
+    app: shelflife
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
