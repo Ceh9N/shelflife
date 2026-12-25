@@ -6,8 +6,8 @@ expiry date. A pick takes units from the batch that expires first, never from
 one that has expired, and decides "today" by the clock in the warehouse, not
 on the server.
 
-> In progress. Phase 1 of 5: picking rules and the API, with stock kept in
-> memory. PostgreSQL comes next.
+> In progress. Phase 2 of 5: picking rules, the API and PostgreSQL. Blocking
+> batches and a write-off report come next.
 
 ## How picking works
 
@@ -17,6 +17,12 @@ on the server.
 2. Batches are taken in order of expiry date, then receipt time, then id.
 3. A pick is made in full or not at all. When there are too few units, nothing
    is taken and the answer says how many could be picked.
+4. A pick locks the product's batches in the database in picking order. Two
+   picks at once, on the same server or on two, never take the same units and
+   never wait on each other in a circle.
+
+Picks are a record of what left the shelf. The database refuses to change or
+remove them, and its checks repeat the API's input rules.
 
 Each rule, its source and the open questions for a real warehouse are in
 [docs/RULES.md](docs/RULES.md).
@@ -58,8 +64,22 @@ A batch's status is `pickable`, `too_short` (fewer days left than required),
 `expired` or `empty`.
 
 Errors are [problem details](https://www.rfc-editor.org/rfc/rfc9457) with a
-stable `code`: `invalid_input` (400, with the `field`), `not_found` (404) or
-`not_enough_stock` (409, with `available`).
+stable `code`: `invalid_input` (400), `not_found` (404) or `not_enough_stock`
+(409, with `available`). Invalid input names the first `field` and lists every
+problem:
+
+```json
+{
+  "status": 400,
+  "code": "invalid_input",
+  "detail": "expiresOn: must not be null",
+  "field": "expiresOn",
+  "errors": [
+    {"field": "expiresOn", "detail": "must not be null"},
+    {"field": "units", "detail": "must be greater than 0"}
+  ]
+}
+```
 
 ## Run with Docker
 
@@ -67,7 +87,14 @@ stable `code`: `invalid_input` (400, with the `field`), `not_found` (404) or
 docker compose up --build
 ```
 
-The API is on http://localhost:8084. Java is not needed on your computer.
+The API is on http://localhost:8084, with PostgreSQL in a second container.
+Java is not needed on your computer.
+
+With JDK 25 installed, `./mvnw spring-boot:test-run` starts the app on port
+8080 with a throwaway PostgreSQL in Docker. To use your own database, run
+`./mvnw spring-boot:run` with `SPRING_DATASOURCE_URL`,
+`SPRING_DATASOURCE_USERNAME` and `SPRING_DATASOURCE_PASSWORD` set. Flyway
+creates the tables on startup.
 
 ## Run on Kubernetes
 
@@ -79,7 +106,8 @@ kubectl --context kind-portfolio -n shelflife port-forward service/shelflife 808
 ```
 
 The script creates a local cluster named `portfolio` if needed, builds the
-image and deploys it. Stop the Docker version first, because both use port
+image, starts PostgreSQL and deploys two replicas of the app. The database
+password is generated on first deploy and never stored in the repository. Stop the Docker version first, because both use port
 8084. To remove it:
 
 ```bash
@@ -92,19 +120,23 @@ kubectl --context kind-portfolio delete namespace shelflife
 docker compose --profile test run --build --rm test
 ```
 
-Or with JDK 25 installed: `./mvnw test`.
+Or with JDK 25 installed: `./mvnw test`. Either way the tests need Docker: they
+run against PostgreSQL 17 in [Testcontainers](https://testcontainers.com/),
+the same version as in Kubernetes.
 
 The tests cover the picking order and its tie-breaks, picks across batches,
 refusing a pick that is too large without changing stock, the day boundary in
 the warehouse's time zone in winter and summer, the minimum days left, 16
-pickers taking the last units at once, and the API with its errors.
+pickers taking the last units at once, the database checks, picks that cannot
+be changed, and the API with its errors.
 
 ## Project layout
 
 ```text
 src/main/java/dev/shelflife/stock/Fefo.java          Picking order, plain Java
 src/main/java/dev/shelflife/stock/ExpiryRules.java   Today's date in the warehouse, batch status
-src/main/java/dev/shelflife/stock/StockService.java  Batches and picks, in memory for now
+src/main/java/dev/shelflife/stock/StockService.java  Batches and picks in PostgreSQL
+src/main/resources/db/migration/                     Flyway migrations
 src/main/java/dev/shelflife/web/                     JSON API and its errors
 docs/RULES.md                                        Rules, their source, open questions
 k8s/                                                 Kubernetes manifests and local-up.sh
@@ -113,12 +145,12 @@ k8s/                                                 Kubernetes manifests and lo
 ## Tech stack
 
 - Java 25, Spring Boot 4.2, Maven
-- JUnit 5 and AssertJ
+- PostgreSQL 17, Flyway, Spring JDBC
+- JUnit 5, AssertJ and Testcontainers
 - Docker and Kubernetes (kind)
 
 ## Known limits
 
-- **Stock is kept in memory.** It is lost on restart, and Kubernetes runs one
-  replica so that all requests see the same stock. Phase 2 moves it to
-  PostgreSQL.
+- **No way to correct stock yet.** A batch counted wrong can only be fixed in
+  the database. Blocking batches and writing them off come in phase 3.
 - **No sign-in.** Anyone who can reach the API can receive and pick.

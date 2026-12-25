@@ -3,8 +3,8 @@ kind: Deployment
 metadata:
   name: shelflife
 spec:
-  # Stock is kept in memory until phase 2, so a second replica would have its own stock.
-  replicas: 1
+  # Both replicas share PostgreSQL; a pick locks the batches it reads.
+  replicas: 2
   selector:
     matchLabels:
       app: shelflife
@@ -28,6 +28,18 @@ spec:
               value: Europe/Amsterdam
             - name: SHELFLIFE_MIN_DAYS_LEFT
               value: "0"
+            - name: SPRING_DATASOURCE_URL
+              value: jdbc:postgresql://postgres:5432/shelflife
+            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: shelflife-db
+                  key: POSTGRES_USER
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: shelflife-db
+                  key: POSTGRES_PASSWORD
           ports:
             - name: http
               containerPort: 8080

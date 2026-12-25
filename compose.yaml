@@ -1,16 +1,46 @@
 services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: shelflife
+      POSTGRES_USER: shelflife
+      POSTGRES_PASSWORD: shelflife-local # local only; Kubernetes generates its own
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U shelflife -d shelflife"]
+      interval: 2s
+      retries: 30
+
   app:
     build:
       context: .
       target: app
+    depends_on:
+      db:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8084:8080"
     environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/shelflife
+      SPRING_DATASOURCE_USERNAME: shelflife
+      SPRING_DATASOURCE_PASSWORD: shelflife-local
       SHELFLIFE_ZONE: Europe/Amsterdam
       SHELFLIFE_MIN_DAYS_LEFT: "0"
 
+  # Testcontainers starts PostgreSQL next to this container through the Docker socket
+  # and reaches it through the host.
   test:
     profiles: [test]
     build:
       context: .
       target: test
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      TESTCONTAINERS_HOST_OVERRIDE: host.docker.internal
+
+volumes:
+  db:
