@@ -1,6 +1,10 @@
 package dev.shelflife.web;
 
 import dev.shelflife.stock.StockException;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
@@ -16,7 +20,7 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 /**
  * Every API error is a problem detail with a stable {@code code}: {@code invalid_input} (400),
  * {@code not_found} (404) or a stock code such as {@code not_enough_stock} (409). Invalid
- * input also names the {@code field}.
+ * input also names the first {@code field} and lists every problem in {@code errors}.
  */
 @RestControllerAdvice
 class ApiErrors extends ResponseEntityExceptionHandler {
@@ -36,16 +40,22 @@ class ApiErrors extends ResponseEntityExceptionHandler {
     @Override
     protected ResponseEntity<Object> handleMethodArgumentNotValid(
             MethodArgumentNotValidException ex, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
-        FieldError field = ex.getBindingResult().getFieldErrors().stream()
-                .sorted((a, b) -> a.getField().compareTo(b.getField()))
-                .findFirst()
-                .orElse(null);
+        List<FieldError> fields = ex.getBindingResult().getFieldErrors().stream()
+                .sorted(Comparator.comparing(FieldError::getField))
+                .toList();
+        FieldError field = fields.isEmpty() ? null : fields.getFirst();
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(
                 HttpStatus.BAD_REQUEST,
                 field == null ? "The request is not valid." : field.getField() + ": " + field.getDefaultMessage());
         problem.setProperty("code", "invalid_input");
         if (field != null) {
             problem.setProperty("field", field.getField());
+            // Every problem, so a form can mark all fields at once. One entry per field.
+            Map<String, String> errors = new LinkedHashMap<>();
+            fields.forEach(f -> errors.putIfAbsent(f.getField(), f.getDefaultMessage()));
+            problem.setProperty("errors", errors.entrySet().stream()
+                    .map(e -> Map.of("field", e.getKey(), "detail", e.getValue()))
+                    .toList());
         }
         return handleExceptionInternal(ex, problem, headers, HttpStatus.BAD_REQUEST, request);
     }

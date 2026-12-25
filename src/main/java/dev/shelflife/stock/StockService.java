@@ -1,25 +1,32 @@
 package dev.shelflife.stock;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.LocalDate;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Keeps batches and picks in memory. One lock guards everything, so two picks can never
- * take the same units. Phase 2 moves this into PostgreSQL.
+ * Batches and picks in PostgreSQL. A pick locks the product's batches in FEFO order, so
+ * two picks, on one replica or two, never take the same units, and always lock in the same
+ * order, so they cannot deadlock.
  */
+@Service
 public class StockService {
 
-    private final ExpiryRules rules;
-    private final Map<Long, Batch> batches = new LinkedHashMap<>();
-    private final Map<Long, Pick> picks = new LinkedHashMap<>();
-    private long lastBatch;
-    private long lastPick;
+    private static final String BATCH = "id, sku, lot, expires_on, received_at, received, units_left";
 
-    public StockService(ExpiryRules rules) {
+    private final JdbcClient jdbc;
+    private final ExpiryRules rules;
+
+    public StockService(JdbcClient jdbc, ExpiryRules rules) {
+        this.jdbc = jdbc;
         this.rules = rules;
     }
 
@@ -32,36 +39,60 @@ public class StockService {
         return sku.strip().toUpperCase(Locale.ROOT);
     }
 
-    public synchronized Batch receive(String sku, String lot, LocalDate expiresOn, int units) {
-        Batch batch = new Batch(++lastBatch, normalSku(sku), lot.strip(), expiresOn, rules.now(), units, units);
-        batches.put(batch.id(), batch);
-        return batch;
+    @Transactional
+    public Batch receive(String sku, String lot, LocalDate expiresOn, int units) {
+        return jdbc.sql("""
+                        INSERT INTO batch (sku, lot, expires_on, received_at, received, units_left)
+                        VALUES (:sku, :lot, :expiresOn, :now, :units, :units)
+                        RETURNING %s""".formatted(BATCH))
+                .param("sku", normalSku(sku))
+                .param("lot", lot.strip())
+                .param("expiresOn", expiresOn)
+                .param("now", OffsetDateTime.ofInstant(rules.now(), ZoneOffset.UTC))
+                .param("units", units)
+                .query(StockService::batch)
+                .single();
     }
 
-    public synchronized Batch batch(long id) {
-        Batch batch = batches.get(id);
-        if (batch == null) {
-            throw StockException.notFound("Batch", id);
-        }
-        return batch;
+    @Transactional(readOnly = true)
+    public Batch batch(long id) {
+        return jdbc.sql("SELECT " + BATCH + " FROM batch WHERE id = ?")
+                .param(id)
+                .query(StockService::batch)
+                .optional()
+                .orElseThrow(() -> StockException.notFound("Batch", id));
     }
 
-    public synchronized Stock stock(String sku) {
+    @Transactional(readOnly = true)
+    public Stock stock(String sku) {
         String wanted = normalSku(sku);
         LocalDate today = rules.today();
-        List<Stock.Entry> entries = batches.values().stream()
-                .filter(b -> b.sku().equals(wanted) && b.left() > 0)
-                .sorted(Fefo.ORDER)
+        List<Stock.Entry> entries = jdbc.sql("""
+                        SELECT %s FROM batch
+                        WHERE sku = ? AND units_left > 0
+                        ORDER BY expires_on, received_at, id""".formatted(BATCH))
+                .param(wanted)
+                .query(StockService::batch)
+                .list()
+                .stream()
                 .map(b -> new Stock.Entry(b, rules.status(b, today), rules.daysLeft(b, today)))
                 .toList();
         return new Stock(wanted, today, entries);
     }
 
     /** Takes units first-expired-first-out, or refuses the whole pick if there are too few. */
-    public synchronized Pick pick(String sku, int units) {
+    @Transactional
+    public Pick pick(String sku, int units) {
         String wanted = normalSku(sku);
         LocalDate today = rules.today();
-        List<Batch> own = batches.values().stream().filter(b -> b.sku().equals(wanted)).toList();
+        List<Batch> own = jdbc.sql("""
+                        SELECT %s FROM batch
+                        WHERE sku = ? AND units_left > 0
+                        ORDER BY expires_on, received_at, id
+                        FOR UPDATE""".formatted(BATCH))
+                .param(wanted)
+                .query(StockService::batch)
+                .list();
         Fefo.Result result = Fefo.allocate(own, units, b -> rules.status(b, today) == BatchStatus.PICKABLE);
         if (result instanceof Fefo.Shortfall(long available)) {
             throw new StockException(
@@ -70,21 +101,60 @@ public class StockService {
                     "Only " + available + " of " + units + " units of " + wanted + " can be picked today.",
                     Map.of("available", available));
         }
-        List<Pick.Line> lines = new ArrayList<>();
+        OffsetDateTime now = OffsetDateTime.ofInstant(rules.now(), ZoneOffset.UTC);
+        long pickId = jdbc.sql("""
+                        INSERT INTO pick (sku, units, picked_at, warehouse_day)
+                        VALUES (?, ?, ?, ?) RETURNING id""")
+                .params(wanted, units, now, today)
+                .query(Long.class)
+                .single();
+        int position = 0;
         for (Fefo.Allocation a : ((Fefo.Taken) result).allocations()) {
-            batches.put(a.batch().id(), a.batch().take(a.units()));
-            lines.add(new Pick.Line(a.batch().id(), a.batch().lot(), a.batch().expiresOn(), a.units()));
+            jdbc.sql("UPDATE batch SET units_left = units_left - ? WHERE id = ?")
+                    .params(a.units(), a.batch().id())
+                    .update();
+            jdbc.sql("INSERT INTO pick_line (pick_id, batch_id, position, units) VALUES (?, ?, ?, ?)")
+                    .params(pickId, a.batch().id(), ++position, a.units())
+                    .update();
         }
-        Pick pick = new Pick(++lastPick, wanted, units, rules.now(), today, lines);
-        picks.put(pick.id(), pick);
-        return pick;
+        return pickById(pickId);
     }
 
-    public synchronized Pick pickById(long id) {
-        Pick pick = picks.get(id);
-        if (pick == null) {
-            throw StockException.notFound("Pick", id);
-        }
-        return pick;
+    @Transactional(readOnly = true)
+    public Pick pickById(long id) {
+        var head = jdbc.sql("SELECT id, sku, units, picked_at, warehouse_day FROM pick WHERE id = ?")
+                .param(id)
+                .query((rs, n) -> new Pick(
+                        rs.getLong("id"),
+                        rs.getString("sku"),
+                        rs.getInt("units"),
+                        rs.getObject("picked_at", OffsetDateTime.class).toInstant(),
+                        rs.getObject("warehouse_day", LocalDate.class),
+                        List.of()))
+                .optional()
+                .orElseThrow(() -> StockException.notFound("Pick", id));
+        List<Pick.Line> lines = jdbc.sql("""
+                        SELECT l.batch_id, b.lot, b.expires_on, l.units
+                        FROM pick_line l JOIN batch b ON b.id = l.batch_id
+                        WHERE l.pick_id = ? ORDER BY l.position""")
+                .param(id)
+                .query((rs, n) -> new Pick.Line(
+                        rs.getLong("batch_id"),
+                        rs.getString("lot"),
+                        rs.getObject("expires_on", LocalDate.class),
+                        rs.getInt("units")))
+                .list();
+        return new Pick(head.id(), head.sku(), head.units(), head.pickedAt(), head.warehouseDay(), lines);
+    }
+
+    private static Batch batch(ResultSet rs, int row) throws SQLException {
+        return new Batch(
+                rs.getLong("id"),
+                rs.getString("sku"),
+                rs.getString("lot"),
+                rs.getObject("expires_on", LocalDate.class),
+                rs.getObject("received_at", OffsetDateTime.class).toInstant(),
+                rs.getInt("received"),
+                rs.getInt("units_left"));
     }
 }

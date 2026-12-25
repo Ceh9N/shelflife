@@ -1,5 +1,6 @@
 package dev.shelflife.web;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -7,45 +8,35 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import dev.shelflife.DatabaseTest;
 import dev.shelflife.TestClock;
+import dev.shelflife.TestData;
 import java.time.Clock;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Import;
-import org.springframework.context.annotation.Primary;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 
-@SpringBootTest
-@Import(StockApiTest.Clocks.class)
+@DatabaseTest
 class StockApiTest {
-
-    @TestConfiguration(proxyBeanMethods = false)
-    static class Clocks {
-        @Bean
-        @Primary
-        TestClock testClock() {
-            return new TestClock("2026-12-31T23:30:00Z");
-        }
-    }
 
     @Autowired WebApplicationContext context;
     @Autowired TestClock clock;
     @Autowired Clock usedClock;
+    @Autowired JdbcClient jdbc;
     MockMvc mvc;
 
     @BeforeEach
     void setUp() {
         mvc = MockMvcBuilders.webAppContextSetup(context).build();
+        TestData.clean(jdbc);
         clock.set("2026-12-31T23:30:00Z"); // already 1 January in Amsterdam
     }
 
@@ -119,6 +110,14 @@ class StockApiTest {
         String location = send("/api/picks", """
                 {"sku": "API-READ", "units": 1}""").andReturn().getResponse().getHeader("Location");
         mvc.perform(get(location)).andExpect(status().isOk()).andExpect(jsonPath("$.units").value(1));
+    }
+
+    @Test
+    void everyInvalidFieldIsListed() throws Exception {
+        send("/api/batches", "{\"sku\": \"MILK\", \"lot\": \"\", \"units\": -1}")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.field").value("expiresOn"))
+                .andExpect(jsonPath("$.errors[*].field").value(contains("expiresOn", "lot", "units")));
     }
 
     @ParameterizedTest(name = "{0}")

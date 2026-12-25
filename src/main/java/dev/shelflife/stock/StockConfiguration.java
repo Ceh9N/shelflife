@@ -16,9 +16,4 @@ class StockConfiguration {
     ExpiryRules expiryRules(Clock clock, ShelfLifeProperties properties) {
         return new ExpiryRules(clock, properties.zone(), properties.minDaysLeft());
     }
-
-    @Bean
-    StockService stockService(ExpiryRules rules) {
-        return new StockService(rules);
-    }
 }
